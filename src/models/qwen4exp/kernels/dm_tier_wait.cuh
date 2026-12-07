@@ -5,14 +5,12 @@
 // window and a code instead of leaving the stream and every launch after it wedged.
 #pragma once
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/dp4a.hpp"   // spin_pause, for the sites that polled with it
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include <cstdint>
 
 namespace basalt::kernels {
 namespace {
-
-// Which word a code names (its kind).
-constexpr unsigned kDmBellPeer = 1, kDmBellCpuPool = 2, kDmBellMix = 3;
 
 __device__ __forceinline__ unsigned long long dm_bell_now() {
     unsigned long long t;
@@ -20,11 +18,16 @@ __device__ __forceinline__ unsigned long long dm_bell_now() {
     return t;
 }
 
+// The bound is timed from the wait's start, and the shared word - which is how another wait's give-up or the host's
+// release reaches a wait - is read every kBellCheck polls, which for a poll that costs a PCIe round trip is tens of
+// microseconds.  Both are deliberate: the bound is what it says, and a wait that lands on time pays one clock read
+// and no word read.
+constexpr uint32_t kBellCheck = 128u;
+
 // Spins until *word reaches want; false when the wait gave up, and then the rows the tier was owed may never arrive,
 // so the caller continues with the ones that did.  `bell` names the word, `line` the layer and `ring` the window's
-// ring, which is what the code carries; `sleep` is the poll's pace, since a word another card or a host thread writes
-// costs a round trip per poll.  The acquire ordering is kept either way; entering the loop is already waiting for
-// another card, so the clock and the shared word are read once a wait is long enough to matter and not before.
+// ring, which is what the code carries.  `sleep` keeps the site's own poll pace (0 pauses); a word another card or a
+// host thread writes costs a round trip per read either way.  The acquire ordering is kept on both paths.
 template <int sleep>
 __device__ __forceinline__ bool dm_tier_wait(const volatile uint32_t* word, uint32_t want, unsigned long long* abort,
                                              unsigned bell, int line, uint32_t ring) {
@@ -32,8 +35,9 @@ __device__ __forceinline__ bool dm_tier_wait(const volatile uint32_t* word, uint
     uint32_t spins = 0;
     bool landed = true;
     while (*word < want) {
-        __nanosleep(sleep);
-        if ((++spins & 1023u) != 0u) continue;
+        if constexpr (sleep > 0) __nanosleep(sleep);
+        else spin_pause();
+        if ((++spins % kBellCheck) != 0u) continue;
         if (wait_give_up(abort, dm_bell_now() - t0, kDmTierWaitBoundNs,
                          wait_abort_code_of(kWaitDmTier, bell, (unsigned) line & 0xffffu, ring))) {
             landed = false;

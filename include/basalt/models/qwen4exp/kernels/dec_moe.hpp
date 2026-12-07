@@ -166,13 +166,14 @@ struct DmPeerArgs {
 /// `work`: the peer computes its heads (bit 30).
 void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, uint8_t* xq_m, float* x_m, uint32_t* seq_m,
                          uint32_t ring, bool work, void* stream);
-/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own; bounded
-/// as dec_moe_mix_wait's wait is).
+/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own).  `layer`
+/// is only what a timed-out wait reports.
 void dec_moe_mix_combine(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count,
-                         void* stream);
-/// CUDA0: spins until done_m >= ring (the peer's mixer share of that ring has landed, the window was released, or the
-/// wait passed kDmTierWaitBoundNs and the window is the host's to discard).
-void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream);
+                         void* stream, int layer = 0);
+/// CUDA0: waits for done_m >= ring (the peer's mixer share of that ring): the wait ends when the word lands, the
+/// window was released, or it passed kDmTierWaitBoundNs, which names itself in the shared abort word and leaves the
+/// window to the host.  `layer` is what a timed-out wait reports.
+void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream, int layer = 0);
 /// Router rows the warm-up's predictor covers.
 constexpr int kDmPredExperts = 512;
 /// A down wait inside a ring that does not end within this long aborts the window (so does a corrupt ring, or the host's
@@ -184,6 +185,8 @@ constexpr unsigned long long kDmWaitLimitNs = 200ull * 1000 * 1000;
 /// instead of waiting forever: the peer window bounds its own waits at kDmWaitLimitNs, which is a delay among blocks
 /// that are already on a card, while a doorbell waits for another card or a host thread.
 constexpr unsigned long long kDmTierWaitBoundNs = 2ull * 1000 * 1000 * 1000;
+/// Which word or row poll a kWaitDmTier code names (its kind), as wait_abort_text spells it.
+constexpr unsigned kDmBellPeer = 1, kDmBellCpuPool = 2, kDmBellMix = 3, kDmBellPeerRows = 4;
 constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
@@ -259,16 +262,18 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
 
 /// The layer's FFN output: entry i's row from its tier (CUDA0's `parts`, the peer's or the CPU pool's mapped rows,
 /// entry i at row i of each), summed with the router weights in native_moe_combine_multi's order, plus `shared`.
-/// With peer_done_m, every block first waits for the tiers the plan uses (peer_done_m / host_flag_m >= ring, bounded as
-/// dec_moe_wait's waits are); null: dec_moe_wait ran before it.  Built with native_moe.cu's math.  `dep` (DEC_GLUE & 4, null words): a
-/// programmatic dependent of a dec_moe_wait launched with `trigger`.  `tag_done` (null words, dep): the peer's rows carry their own arrival, a row dword still holding dec_moe_tag_word() is not yet
-/// written; the combine polls them (tag_done >= ring ends the poll for a released window) and restores the word after
-/// reading, so dec_moe_wait runs with `skip_peer`.  `cpu_done` (with tag_done, not dep): no dec_moe_wait runs before
-/// the combine; when the layer has CPU entries one of its threads waits for cpu_done >= ring (bounded as
-/// dec_moe_wait's waits are) and passes the ring on
+/// With peer_done_m, every block first waits for the tiers the plan uses (peer_done_m / host_flag_m >= ring); null:
+/// dec_moe_wait ran before it.  Built with native_moe.cu's math.  `dep` (DEC_GLUE & 4, null words): a
+/// programmatic dependent of a dec_moe_wait launched with `trigger`.  `tag_done` (null words, dep): the peer's rows
+/// carry their own arrival, a row dword still holding dec_moe_tag_word() is not yet written; the combine polls them
+/// (tag_done >= ring ends the poll for a released window) and restores the word after reading, so dec_moe_wait runs
+/// with `skip_peer`.  `cpu_done` (with tag_done, not dep): no dec_moe_wait runs before the combine; when the layer
+/// has CPU entries one of its threads waits for cpu_done >= ring and passes the ring on
 /// through `cpu_seen` (one device word, zeroed once: it steps through each window's rings in order, holding the ring
 /// with its top bit set while that thread waits) to the others; a layer with peer entries and no CPU entries holds the
 /// ring with bit 30 set until that thread's own peer rows are in.
+/// Every wait here, the tier words and the row poll alike, ends at kDmTierWaitBoundNs and names itself in the shared
+/// abort word (wait_abort.hpp), which the host reads after a window; `layer` is what such a report carries.
 /// `shared_gate` ([n_tok], or null): `shared` is the shared expert before its per-token gate, and the combine applies
 /// it as shared_expert_multi does (one IEEE product per value) before the add.
 constexpr uint32_t dec_moe_tag_word() { return 0x7fa5a5a5u; }
@@ -277,6 +282,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep = false, const volatile uint32_t* tag_done = nullptr,
                      const volatile uint32_t* cpu_done = nullptr, unsigned int* cpu_seen = nullptr,
-                     const float* shared_gate = nullptr);
+                     const float* shared_gate = nullptr, int layer = 0);
 
 }  // namespace basalt::kernels

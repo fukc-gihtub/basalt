@@ -117,8 +117,9 @@ __global__ void dm_mix_publish_kernel(const uint4* __restrict__ xq, int n16, con
     }
 }
 
-__global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring, unsigned long long* abort) {
-    (void) dm_tier_wait<64>(done_m, ring, abort, kDmBellMix, 0, ring);
+__global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring, unsigned long long* abort,
+                                   int layer) {
+    (void) dm_tier_wait<0>(done_m, ring, abort, kDmBellMix, layer, ring);
 }
 
 void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, uint8_t* xq_m, float* x_m, uint32_t* seq_m,
@@ -132,22 +133,22 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
 }
 
 __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out,
-                                      int count, unsigned long long* abort) {
-    if (threadIdx.x == 0) (void) dm_tier_wait<64>(done_m, ring, abort, kDmBellMix, 0, ring);
+                                      int count, unsigned long long* abort, int layer) {
+    if (threadIdx.x == 0) (void) dm_tier_wait<0>(done_m, ring, abort, kDmBellMix, layer, ring);
     __syncthreads();
     __threadfence_system();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) out[i] += __ldcv(part_m + i);
 }
 
 void dec_moe_mix_combine(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count,
-                         void* stream) {
+                         void* stream, int layer) {
     dm_mix_combine_kernel<<<(count + 255) / 256, 256, 0, (cudaStream_t) stream>>>(done_m, ring, part_m, out, count,
-                                                                                   wait_abort_device_word());
+                                                                                   wait_abort_device_word(), layer);
     check("dec_moe_mix_combine");
 }
 
-void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream) {
-    dm_mix_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(done_m, ring, wait_abort_device_word());
+void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream, int layer) {
+    dm_mix_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(done_m, ring, wait_abort_device_word(), layer);
     check("dec_moe_mix_wait");
 }
 

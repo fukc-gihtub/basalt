@@ -185,12 +185,15 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
                                             (a.rows ? 1u << 29 : 0u);
 }
 
-// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both).  A
-// word that gives up at kDmTierWaitBoundNs, or once another bounded wait has set the abort word, is not recorded: it
-// never landed, and the window is the host's to discard.
+// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both).  With
+// `skip_peer` the peer's rows are polled by the combine (their own words say they arrived), so its word is not a wait
+// of this launch and is not timed either.  A word that gives up at kDmTierWaitBoundNs, or once another bounded wait
+// has set the abort word, is not recorded: it never landed, and neither is S[3], whose claim is that both did.  The
+// window is the host's to discard.
 __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                              uint32_t ring, unsigned long long* S, unsigned long long* abort) {
-    bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
+                              uint32_t ring, unsigned long long* S, unsigned long long* abort, int layer,
+                              bool skip_peer) {
+    bool pd = plan->counts[2] == 0 || skip_peer, cd = plan->counts[3] == 0;
     const unsigned long long t0 = dm_bell_now();
     uint32_t spins = 0;
     while (!pd || !cd) {
@@ -199,11 +202,13 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
         if (pd && cd) break;
         __nanosleep(32);
         // whichever word is still short is the one the code names
-        if ((++spins & 1023u) == 0u &&
+        if ((++spins % kBellCheck) == 0u &&
             wait_give_up(abort, dm_bell_now() - t0, kDmTierWaitBoundNs,
-                         wait_abort_code_of(kWaitDmTier, pd ? kDmBellCpuPool : kDmBellPeer, 0u, ring)))
+                         wait_abort_code_of(kWaitDmTier, pd ? kDmBellCpuPool : kDmBellPeer, (unsigned) layer & 0xffffu,
+                                            ring)))
             break;
     }
+    if (!pd || !cd) return;
     __threadfence_system();
     S[3] = dm_clock();
 }

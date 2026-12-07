@@ -97,13 +97,14 @@ __device__ __forceinline__ float sh_mul(float a, float b) {
 __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                   const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                   const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,
-                                  const volatile uint32_t* peer_done, const volatile uint32_t* host_flag, uint32_t ring,
-                                  const float* __restrict__ sh_gate, unsigned long long* abort = nullptr) {
+                                  unsigned long long* abort, int layer, const volatile uint32_t* peer_done,
+                                  const volatile uint32_t* host_flag, uint32_t ring,
+                                  const float* __restrict__ sh_gate) {
     __shared__ int s_kind[16];
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
-        if (plan->counts[2] > 0) (void) dm_tier_wait<100>(peer_done, ring, abort, kDmBellPeer, 0, ring);
-        if (plan->counts[3] > 0) (void) dm_tier_wait<100>(host_flag, ring, abort, kDmBellCpuPool, 0, ring);
+        if (plan->counts[2] > 0) (void) dm_tier_wait<100>(peer_done, ring, abort, kDmBellPeer, layer, ring);
+        if (plan->counts[3] > 0) (void) dm_tier_wait<100>(host_flag, ring, abort, kDmBellCpuPool, layer, ring);
     }
     if (threadIdx.x < k) s_kind[threadIdx.x] = plan->kind[tk * k + threadIdx.x];
     __syncthreads();
@@ -141,10 +142,10 @@ template<int KM, bool DEP, bool TAG = false, bool WAITC = false>
 __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float* peer_rows, const float* cpu_rows,
                                    const DmPlan* __restrict__ plan, const float* __restrict__ weights,
                                    const float* __restrict__ shared,
-                                   float* __restrict__ output, int64_t n_embd, int k,
-                                   const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
+                                   float* __restrict__ output, int64_t n_embd, int k, unsigned long long* abort,
+                                   int layer, const volatile uint32_t* tag_done = nullptr, uint32_t ring = 0,
                                    const volatile uint32_t* cpu_done = nullptr, unsigned* cpu_seen = nullptr,
-                                   const float* __restrict__ sh_gate = nullptr, unsigned long long* abort = nullptr) {
+                                   const float* __restrict__ sh_gate = nullptr) {
     static_assert(!WAITC || (TAG && !DEP), "the CPU pool's word is waited for inside a plain launch");
     __shared__ int s_kind[16];
     // the next kernel (the hc read) may start its blocks and stage weights while this one waits
@@ -196,7 +197,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             if (cpu) {
                 st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
-                (void) dm_tier_wait<64>(cpu_done, ring, abort, kDmBellCpuPool, 0, ring);
+                (void) dm_tier_wait<64>(cpu_done, ring, abort, kDmBellCpuPool, layer, ring);
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
         }
@@ -211,27 +212,46 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         if ((unsigned) kd > 1u && !(TAG && kd >= 2)) v[j] = __ldcv(mapped_row(j, kd));
     }
     if constexpr (TAG) {
-        // a peer row still holding the tag word is read again until none is; a released window (tag_done past ring)
-        // ends the poll after one more read, with whatever the rows hold.  After a row that had to be waited for, the
-        // later peer rows still waiting are read again together, so their landing costs one round trip, not one each.
+        // a peer row still holding the tag word is read again until none is; a released window (tag_done past ring) or
+        // a poll past kDmTierWaitBoundNs ends the polling of every row with whatever they hold, and the second names
+        // the layer whose peer rows did not land.  A row that lands after its poll gave up stays written: the window
+        // is discarded and runs no further one, so nothing reads it.  After a row that had to be waited for, the later
+        // peer rows still waiting are read again together, so their landing costs one round trip, not one each.
         constexpr unsigned tag = 0x7fa5a5a5u;
         auto waiting = [&](const float4& x) {
             return __float_as_uint(x.x) == tag || __float_as_uint(x.y) == tag || __float_as_uint(x.z) == tag ||
                    __float_as_uint(x.w) == tag;
         };
+        unsigned long long t0 = 0;   // the first row that has to be polled starts the clock, for one deadline
+        bool gave = false;           // past it no row is polled again
 #pragma unroll
         for (int j = 0; j < KM; ++j) {
             if (j >= k) break;
             if (s_kind[j] < 2) continue;
             float4* const src = const_cast<float4*>(mapped_row(j, 2));
             unsigned spins = 0;
-            bool rel = false;
+            bool ended = gave;
             while (waiting(v[j])) {
-                if (rel) break;
-                if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                if (ended) break;
+                // the release word and the bound are read far less often than the row, which costs a round trip
+                if ((++spins & 63u) == 0u) {
+                    if (*tag_done >= ring) {
+                        __threadfence_system();
+                        ended = true;
+                    } else {
+                        if (t0 == 0ull) t0 = dm_bell_now();
+                        const unsigned long long el = dm_bell_now() - t0;
+                        if (el > kWaitPollNs && wait_give_up(abort, el, kDmTierWaitBoundNs,
+                                                             wait_abort_code_of(kWaitDmTier, kDmBellPeerRows,
+                                                                                (unsigned) layer & 0xffffu, ring))) {
+                            ended = true;
+                            gave = true;
+                        }
+                    }
+                }
                 v[j] = __ldcv(src);
             }
-            if (spins > 0) {
+            if (spins > 0 && !ended) {
 #pragma unroll
                 for (int i = j + 1; i < KM; ++i) {
                     if (i >= k) break;
@@ -261,7 +281,7 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k, int n_tok,
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep, const volatile uint32_t* tag_done, const volatile uint32_t* cpu_done,
-                     unsigned* cpu_seen, const float* shared_gate) {
+                     unsigned* cpu_seen, const float* shared_gate, int layer) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 ||
         (cpu_done != nullptr && (dep || tag_done == nullptr || cpu_seen == nullptr)))
         throw std::invalid_argument("dec_moe_combine requires a stream, width, 1..15 experts, tokens");
@@ -281,25 +301,25 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         unsigned long long* const abort = wait_abort_device_word();
         if (cpu_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false, true, true>, parts, peer_rows_m, cpu_rows_m, plan,
-                                      weights, shared, output, n_embd, ki, tag_done, ring, cpu_done, cpu_seen, shared_gate,
-                                      abort);
+                                      weights, shared, output, n_embd, ki, abort, layer, tag_done, ring, cpu_done, cpu_seen,
+                                      shared_gate);
         else if (dep && tag_done != nullptr)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, tag_done, ring, none, nseen, shared_gate, abort);
+                                      shared, output, n_embd, ki, abort, layer, tag_done, ring, none, nseen, shared_gate);
         else if (dep)
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, true>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, abort);
+                                      shared, output, n_embd, ki, abort, layer, none, 0u, none, nseen, shared_gate);
         else
             (void) cudaLaunchKernelEx(&cfg, dm_combine4_kernel<10, false>, parts, peer_rows_m, cpu_rows_m, plan, weights,
-                                      shared, output, n_embd, ki, none, 0u, none, nseen, shared_gate, abort);
+                                      shared, output, n_embd, ki, abort, layer, none, 0u, none, nseen, shared_gate);
         const auto error = cudaGetLastError();
         if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
         return;
     }
     dm_combine_kernel<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
                         static_cast<cudaStream_t>(stream)>>>(parts, peer_rows_m, cpu_rows_m, plan, weights, shared,
-                                                             output, n_embd, int(k), peer_done_m, host_flag_m, ring,
-                                                             shared_gate, wait_abort_device_word());
+                                                             output, n_embd, int(k), wait_abort_device_word(), layer,
+                                                             peer_done_m, host_flag_m, ring, shared_gate);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
