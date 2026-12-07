@@ -13,6 +13,7 @@
 
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/wait_abort.hpp"   // the kWaitDmTier kind ids a report carries
 
 #include <cstddef>
 #include <cstdint>
@@ -166,14 +167,13 @@ struct DmPeerArgs {
 /// `work`: the peer computes its heads (bit 30).
 void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, uint8_t* xq_m, float* x_m, uint32_t* seq_m,
                          uint32_t ring, bool work, void* stream);
-/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own).  `layer`
-/// is only what a timed-out wait reports.
+/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own).
 void dec_moe_mix_combine(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count,
-                         void* stream, int layer = 0);
+                         void* stream, int layer);
 /// CUDA0: waits for done_m >= ring (the peer's mixer share of that ring): the wait ends when the word lands, the
 /// window was released, or it passed kDmTierWaitBoundNs, which names itself in the shared abort word and leaves the
-/// window to the host.  `layer` is what a timed-out wait reports.
-void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream, int layer = 0);
+/// window to the host.
+void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream, int layer);
 /// Router rows the warm-up's predictor covers.
 constexpr int kDmPredExperts = 512;
 /// A down wait inside a ring that does not end within this long aborts the window (so does a corrupt ring, or the host's
@@ -185,8 +185,9 @@ constexpr unsigned long long kDmWaitLimitNs = 200ull * 1000 * 1000;
 /// instead of waiting forever: the peer window bounds its own waits at kDmWaitLimitNs, which is a delay among blocks
 /// that are already on a card, while a doorbell waits for another card or a host thread.
 constexpr unsigned long long kDmTierWaitBoundNs = 2ull * 1000 * 1000 * 1000;
-/// Which word or row poll a kWaitDmTier code names (its kind), as wait_abort_text spells it.
-constexpr unsigned kDmBellPeer = 1, kDmBellCpuPool = 2, kDmBellMix = 3, kDmBellPeerRows = 4;
+/// Which word or row poll a kWaitDmTier code names; the ids and their wording are the wait-abort header's.
+constexpr unsigned kDmBellPeer = kWaitDmTierPeer, kDmBellCpuPool = kWaitDmTierCpuPool, kDmBellMix = kWaitDmTierMix,
+                   kDmBellPeerRows = kWaitDmTierPeerRows;
 constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
@@ -273,7 +274,8 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
 /// with its top bit set while that thread waits) to the others; a layer with peer entries and no CPU entries holds the
 /// ring with bit 30 set until that thread's own peer rows are in.
 /// Every wait here, the tier words and the row poll alike, ends at kDmTierWaitBoundNs and names itself in the shared
-/// abort word (wait_abort.hpp), which the host reads after a window; `layer` is what such a report carries.
+/// abort word (wait_abort.hpp), which the host reads after a window; `layer` is what such a report carries, and a
+/// caller with no layer to name leaves it at -1, which reads as "layer unknown".
 /// `shared_gate` ([n_tok], or null): `shared` is the shared expert before its per-token gate, and the combine applies
 /// it as shared_expert_multi does (one IEEE product per value) before the add.
 constexpr uint32_t dec_moe_tag_word() { return 0x7fa5a5a5u; }
@@ -282,6 +284,6 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
                      const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m, uint32_t ring,
                      void* stream, bool dep = false, const volatile uint32_t* tag_done = nullptr,
                      const volatile uint32_t* cpu_done = nullptr, unsigned int* cpu_seen = nullptr,
-                     const float* shared_gate = nullptr, int layer = 0);
+                     const float* shared_gate = nullptr, int layer = -1);
 
 }  // namespace basalt::kernels

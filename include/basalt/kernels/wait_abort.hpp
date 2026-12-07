@@ -10,11 +10,16 @@
 
 namespace basalt::kernels {
 
-/// who timed out (the code's bits 56..62).  A device-planned MoE tier's doorbell puts the word it waited on in kind
-/// (1 the peer's done word, 2 the CPU pool's flag, 3 a split layer's mixer share), the layer in line and the ring in
-/// block; the others put a source line in line and a block index in block.
+/// who timed out (the code's bits 56..62).  A device-planned MoE tier's doorbell puts the word or the rows it waited
+/// on in kind (the kWaitDmTier* below), the layer in line and the ring in block; the others put a source line in
+/// line and a block index in block.  The kind ids live here because wait_abort_text spells them out.
 constexpr unsigned kWaitMidChain = 1, kWaitCommitFinisher = 2, kWaitHostRelease = 3, kWaitDmTier = 4;
-/// a bounded wait reads the word only once it has waited this long
+constexpr unsigned kWaitDmTierPeer = 1, kWaitDmTierCpuPool = 2, kWaitDmTierMix = 3, kWaitDmTierPeerRows = 4;
+/// A line field of 0xffff means the caller had no line or layer to name (it encodes -1), so a missing one reads as
+/// "unknown" rather than as the plausible 0.
+constexpr unsigned kWaitLineNoLayer = 0xffffu;
+/// A bounded wait reads the word only once it has waited this long, so a release, or another wait's give-up, reaches
+/// a waiting wait about this long after it happens.
 constexpr unsigned long long kWaitPollNs = 1000000ull;
 
 /// Allocate the word (mapped host memory, shared portable across cards when multi-GPU with per-device fallback) and
@@ -43,7 +48,10 @@ __device__ __forceinline__ unsigned long long wait_abort_code_of(unsigned who, u
            ((unsigned long long) (line & 0xffffu) << 32) | (unsigned long long) block;
 }
 // A wait that has run `elapsed` ns (>= kWaitPollNs): true when it gives up, i.e. the word is set, or `elapsed` has
-// passed `bound` (the word is then set to `code`).
+// passed `bound` (the word is then set to `code`).  The store is not a compare-exchange: the word is host-mapped, and
+// a system-scope exchange on it needs PCIe atomics, which not every root complex has.  Two waits that give up at the
+// same moment can both store, and the last one's code is what is read; the first reader sees a code either way, so
+// the word says only that a bounded wait gave up and one report of several is as good as any.
 static __device__ __noinline__ bool wait_give_up(unsigned long long* word, unsigned long long elapsed,
                                                  unsigned long long bound, unsigned long long code) {
     if (word == nullptr) return elapsed > bound;

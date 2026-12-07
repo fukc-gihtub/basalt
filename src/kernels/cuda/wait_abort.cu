@@ -122,10 +122,14 @@ std::string wait_abort_text(unsigned long long code) {
     const unsigned kind = (unsigned) (code >> 48) & 0xffu, line = (unsigned) (code >> 32) & 0xffffu;
     const unsigned block = (unsigned) code;
     char buf[128];
-    if (who == kWaitDmTier)   // its fields name a tier's wait; the ids are the kDmBell* of dm_tier_wait.cuh
-        std::snprintf(buf, sizeof buf, "expert tier doorbell: %s, layer %u, ring %u",
-                      kind == 1u ? "peer done word" : kind == 2u ? "CPU pool flag" : kind == 3u ? "mixer share"
-                      : kind == 4u ? "peer rows" : "word?", line, block);
+    char what[32];
+    if (line == kWaitLineNoLayer) std::snprintf(what, sizeof what, "layer unknown");
+    else std::snprintf(what, sizeof what, "layer %u", line);
+    if (who == kWaitDmTier)
+        std::snprintf(buf, sizeof buf, "expert tier doorbell: %s, %s, ring %u",
+                      kind == kWaitDmTierPeer ? "peer done word" : kind == kWaitDmTierCpuPool ? "CPU pool flag"
+                      : kind == kWaitDmTierMix ? "mixer share" : kind == kWaitDmTierPeerRows ? "peer rows" : "word?",
+                      what, block);
     else
         std::snprintf(buf, sizeof buf, "%s: kind %u, line %u, block %u",
                       who == kWaitMidChain ? "mid chain" : who == kWaitCommitFinisher ? "commit finisher"

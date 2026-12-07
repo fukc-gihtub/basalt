@@ -18,16 +18,18 @@ __device__ __forceinline__ unsigned long long dm_bell_now() {
     return t;
 }
 
-// The bound is timed from the wait's start, and the shared word - which is how another wait's give-up or the host's
-// release reaches a wait - is read every kBellCheck polls, which for a poll that costs a PCIe round trip is tens of
-// microseconds.  Both are deliberate: the bound is what it says, and a wait that lands on time pays one clock read
+// The bound is timed from the wait's start.  The shared word - how another wait's give-up or the host's release
+// reaches a wait - is read every kBellCheck polls, and wait_give_up only looks at it once the wait has run
+// kWaitPollNs, so what a release costs a waiting wait is about kWaitPollNs, whatever the poll interval.  Timing the
+// bound from the start rather than from the first check is deliberate; a wait that lands on time pays one clock read
 // and no word read.
 constexpr uint32_t kBellCheck = 128u;
 
 // Spins until *word reaches want; false when the wait gave up, and then the rows the tier was owed may never arrive,
 // so the caller continues with the ones that did.  `bell` names the word, `line` the layer and `ring` the window's
-// ring, which is what the code carries.  `sleep` keeps the site's own poll pace (0 pauses); a word another card or a
-// host thread writes costs a round trip per read either way.  The acquire ordering is kept on both paths.
+// ring, which is what the code carries; a `line` of -1 encodes as kWaitLineNoLayer and reads as "layer unknown".
+// `sleep` keeps the site's own poll pace (0 pauses); a word another card or a host thread writes costs a round trip
+// per read either way.  The acquire ordering is kept on both paths.
 template <int sleep>
 __device__ __forceinline__ bool dm_tier_wait(const volatile uint32_t* word, uint32_t want, unsigned long long* abort,
                                              unsigned bell, int line, uint32_t ring) {

@@ -170,7 +170,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
         stats[1] = dm_clock();
-        dm_poll_tiers(plan, peer_done, host_flag, ring, stats, abort, layer, (trigger & 2) != 0);
+        dm_poll_tiers(plan, peer_done, host_flag, ring, stats, abort, layer);
         pdl_wait();
         dm_stat_record(stats, plan, layer);
         return;

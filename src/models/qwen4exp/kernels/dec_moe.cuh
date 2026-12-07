@@ -185,15 +185,18 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
                                             (a.rows ? 1u << 29 : 0u);
 }
 
-// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both).  With
-// `skip_peer` the peer's rows are polled by the combine (their own words say they arrived), so its word is not a wait
-// of this launch and is not timed either.  A word that gives up at kDmTierWaitBoundNs, or once another bounded wait
-// has set the abort word, is not recorded: it never landed, and neither is S[3], whose claim is that both did.  The
-// window is the host's to discard.
+// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both).  The
+// peer's word is waited for even when `skip_peer` tells the combine to poll the peer's rows instead: the peer window
+// raises its done word for every ring it serves (dec_moe_peer.cuh:224-229, and past every ring when it aborts), so
+// this path is not waiting on something the tag protocol can leave behind - and a word that does not advance means
+// that window is stuck, which is fatal either way.  Skipping it would also leave S[2] unwritten while dm_stat_record
+// reads it whenever the plan has peer entries (dec_moe.cuh:26-35), reporting a tier that never landed as one that
+// landed at zero.  A word that gives up at kDmTierWaitBoundNs, or once another bounded wait has set the abort word,
+// is not recorded: it never landed, and neither is S[3], whose claim is that both did.  The window is the host's to
+// discard.
 __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                              uint32_t ring, unsigned long long* S, unsigned long long* abort, int layer,
-                              bool skip_peer) {
-    bool pd = plan->counts[2] == 0 || skip_peer, cd = plan->counts[3] == 0;
+                              uint32_t ring, unsigned long long* S, unsigned long long* abort, int layer) {
+    bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     const unsigned long long t0 = dm_bell_now();
     uint32_t spins = 0;
     while (!pd || !cd) {
