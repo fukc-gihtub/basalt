@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "dm_tier_wait.cuh"   // the tail's bounded doorbell waits, on the shared abort word
 
 namespace basalt::kernels {
 namespace {
@@ -184,14 +185,24 @@ __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
                                             (a.rows ? 1u << 29 : 0u);
 }
 
-// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
+// both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both).  A
+// word that gives up at kDmTierWaitBoundNs, or once another bounded wait has set the abort word, is not recorded: it
+// never landed, and the window is the host's to discard.
 __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                              uint32_t ring, unsigned long long* S) {
+                              uint32_t ring, unsigned long long* S, unsigned long long* abort) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
+    const unsigned long long t0 = dm_bell_now();
+    uint32_t spins = 0;
     while (!pd || !cd) {
         if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
         if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
-        if (!pd || !cd) __nanosleep(32);
+        if (pd && cd) break;
+        __nanosleep(32);
+        // whichever word is still short is the one the code names
+        if ((++spins & 1023u) == 0u &&
+            wait_give_up(abort, dm_bell_now() - t0, kDmTierWaitBoundNs,
+                         wait_abort_code_of(kWaitDmTier, pd ? kDmBellCpuPool : kDmBellPeer, 0u, ring)))
+            break;
     }
     __threadfence_system();
     S[3] = dm_clock();

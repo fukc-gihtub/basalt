@@ -166,10 +166,12 @@ struct DmPeerArgs {
 /// `work`: the peer computes its heads (bit 30).
 void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, uint8_t* xq_m, float* x_m, uint32_t* seq_m,
                          uint32_t ring, bool work, void* stream);
-/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own).
+/// CUDA0: out[i] += part_m[i] for i < count once done_m >= ring (the peer's share added after CUDA0's own; bounded
+/// as dec_moe_mix_wait's wait is).
 void dec_moe_mix_combine(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count,
                          void* stream);
-/// CUDA0: spins until done_m >= ring (the peer's mixer share of that ring has landed or the window was released).
+/// CUDA0: spins until done_m >= ring (the peer's mixer share of that ring has landed, the window was released, or the
+/// wait passed kDmTierWaitBoundNs and the window is the host's to discard).
 void dec_moe_mix_wait(const volatile uint32_t* done_m, uint32_t ring, void* stream);
 /// Router rows the warm-up's predictor covers.
 constexpr int kDmPredExperts = 512;
@@ -177,6 +179,11 @@ constexpr int kDmPredExperts = 512;
 /// release while a ring runs): the kernel writes its record to diag_m, raises done_m past every ring (CUDA0's waits
 /// pass) and exits.
 constexpr unsigned long long kDmWaitLimitNs = 200ull * 1000 * 1000;
+/// A tier's doorbell (the peer's done word, the CPU pool's flag, a split layer's mixer share) that has not landed
+/// within this long ends its wait with the shared abort word set (wait_abort.hpp), and the host discards that window
+/// instead of waiting forever: the peer window bounds its own waits at kDmWaitLimitNs, which is a delay among blocks
+/// that are already on a card, while a doorbell waits for another card or a host thread.
+constexpr unsigned long long kDmTierWaitBoundNs = 2ull * 1000 * 1000 * 1000;
 constexpr int kDmDiagWords = 16;
 /// The abort record in words (empty when diag[0] is 0).
 std::string dec_moe_peer_diag(const uint32_t* diag);
@@ -226,8 +233,10 @@ constexpr int kDmStatWords = kDmStatCpu + 16;
 std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 
 /// CUDA0's spin until the tiers this layer uses have landed (the combine waits by itself; this one is for profiles).
-/// `trigger`: the next launch (a programmatic dependent) may start while this one waits.  `skip_peer`: the peer's
-/// rows are polled by the combine (its tag_done), so only the CPU pool's word is waited for.
+/// A word that has not landed within kDmTierWaitBoundNs ends the wait and names itself in the shared abort word
+/// (wait_abort.hpp), which the host reads after a window.  `trigger`: the next launch (a programmatic dependent) may
+/// start while this one waits.  `skip_peer`: the peer's rows are polled by the combine (its tag_done), so only the
+/// CPU pool's word is waited for.
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats = nullptr, int layer = 0, bool trigger = false,
                   bool skip_peer = false);
@@ -250,12 +259,13 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
 
 /// The layer's FFN output: entry i's row from its tier (CUDA0's `parts`, the peer's or the CPU pool's mapped rows,
 /// entry i at row i of each), summed with the router weights in native_moe_combine_multi's order, plus `shared`.
-/// With peer_done_m, every block first waits for the tiers the plan uses (peer_done_m / host_flag_m >= ring); null:
-/// dec_moe_wait ran before it.  Built with native_moe.cu's math.  `dep` (DEC_GLUE & 4, null words): a
+/// With peer_done_m, every block first waits for the tiers the plan uses (peer_done_m / host_flag_m >= ring, bounded as
+/// dec_moe_wait's waits are); null: dec_moe_wait ran before it.  Built with native_moe.cu's math.  `dep` (DEC_GLUE & 4, null words): a
 /// programmatic dependent of a dec_moe_wait launched with `trigger`.  `tag_done` (null words, dep): the peer's rows carry their own arrival, a row dword still holding dec_moe_tag_word() is not yet
 /// written; the combine polls them (tag_done >= ring ends the poll for a released window) and restores the word after
 /// reading, so dec_moe_wait runs with `skip_peer`.  `cpu_done` (with tag_done, not dep): no dec_moe_wait runs before
-/// the combine; when the layer has CPU entries one of its threads waits for cpu_done >= ring and passes the ring on
+/// the combine; when the layer has CPU entries one of its threads waits for cpu_done >= ring (bounded as
+/// dec_moe_wait's waits are) and passes the ring on
 /// through `cpu_seen` (one device word, zeroed once: it steps through each window's rings in order, holding the ring
 /// with its top bit set while that thread waits) to the others; a layer with peer entries and no CPU entries holds the
 /// ring with bit 30 set until that thread's own peer rows are in.
