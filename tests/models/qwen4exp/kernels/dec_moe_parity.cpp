@@ -9,6 +9,8 @@
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
 //                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
+//     build/dec_moe_parity --wait-bounds ...   (runs the bounded tier-wait cases first: each costs about one
+//                                              kDmTierWaitBoundNs, so one of the modes should ask for them)
 //
 // Per layer (default: one of each gate/up + down format pair):
 //   peer math   the persistent kernel's work items (dec_moe_peer_math_test) vs native_expert_grouped, every card
@@ -568,6 +570,8 @@ void check_tier_wait_bounded(cudaStream_t s) {
     K::wait_abort_init();
     constexpr double kBoundS = (double) K::kDmTierWaitBoundNs / 1e9;
     constexpr int NT = 1, KD = 1, WIDTH = 256;   // one row, one entry, a width the 4-column combine takes
+    constexpr int XLAYER = 3;                    // what every case asks the report to carry, and checks it for
+    constexpr uint32_t XRING = 1u;
     K::DmPlan* d_plan = nullptr;
     float *parts = nullptr, *rows = nullptr, *wts = nullptr, *out = nullptr;
     unsigned* seen = nullptr;
@@ -595,35 +599,45 @@ void check_tier_wait_bounded(cudaStream_t s) {
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0) {}
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const unsigned long long code = K::wait_abort_code();
+        // the whole code, not just the family: a report that had lost its layer or its ring would pass a check on
+        // the two fields that matter most for finding the wait
         const bool named = (code >> 56 & 0x7fu) == (unsigned long long) K::kWaitDmTier &&
-                           (code >> 48 & 0xffu) == (unsigned long long) kind;
-        // the shared word's whole point: a second wait in the same launch falls through at once, so a launch costs
-        // one bound and not one per word it waits for
+                           (code >> 48 & 0xffu) == (unsigned long long) kind &&
+                           (code >> 32 & 0xffffu) == (unsigned long long) XLAYER && (unsigned) code == XRING;
+        // the shared word's whole point: a second wait in the same launch falls through at once, so a launch costs one
+        // bound and not one per word it waits for.  That claim is checked where it is deterministic - one thread
+        // waiting two words in order, so the first word's code is set before the second wait begins.
         const bool one_bound = took < kBoundS + 3.0;
         std::printf("  %s: %s in %.2f s, word %s: %s\n", what, q == cudaSuccess ? "ended" : "STILL WAITING", took,
                     named ? "named" : "NOT NAMED", code != 0 ? K::wait_abort_text(code).c_str() : "nothing");
-        if (q != cudaSuccess) *(volatile uint32_t*) bell = UINT32_MAX;   // let the launch finish before the frees
+        if (q != cudaSuccess) {   // let a stuck launch finish before the next case re-zeroes these words and the frees
+            *(volatile uint32_t*) bell = UINT32_MAX;        // the tier words
+            *(volatile uint32_t*) (bell + 1) = UINT32_MAX;   // tag_done is what ends a peer-row poll
+            while (cudaStreamQuery(s) == cudaErrorNotReady &&
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0) {}
+            (void) cudaStreamSynchronize(s);
+        }
         if (q != cudaSuccess || !named || !one_bound) ++g_fail;
         K::wait_abort_clear();
     };
     K::DmPlan both{};
     both.counts[2] = both.counts[3] = 1;
     expect_give_up("wait kernel, both words stuck", K::kDmBellPeer, both,
-                   [&] { K::dec_moe_wait(d_plan, bell, bell, 1u, s, nullptr, 3, false, false); });
+                   [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, nullptr, XLAYER, false, false); });
     unsigned long long* wstat = nullptr;   // the counters' path polls both words itself
     ck(cudaMalloc((void**) &wstat, (size_t) K::kDmStatWords * 8), "wait bound stats");
     ck(cudaMemsetAsync(wstat, 0, (size_t) K::kDmStatWords * 8, s), "wait bound stats zero");
     expect_give_up("wait kernel, counters on", K::kDmBellPeer, both,
-                   [&] { K::dec_moe_wait(d_plan, bell, bell, 1u, s, wstat, 3, false, false); });
+                   [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
     (void) cudaFree(wstat);
     expect_give_up("mixer share, word stuck", K::kDmBellMix, both,
-                   [&] { K::dec_moe_mix_wait(bell, 1u, s, 3); });
+                   [&] { K::dec_moe_mix_wait(bell, XRING, s, XLAYER); });
     K::DmPlan cpu{};
     cpu.counts[3] = 1;
     cpu.kind[0] = -1;   // the row is the CPU pool's
     expect_give_up("combine, CPU pool word (default path)", K::kDmBellCpuPool, cpu, [&] {
         K::dec_moe_combine(parts, rows, rows + (size_t) NT * KD * WIDTH, d_plan, wts, nullptr, out, WIDTH, KD, NT,
-                           nullptr, nullptr, 1u, s, false, bell + 1, bell, seen, nullptr, 3);
+                           nullptr, nullptr, XRING, s, false, bell + 1, bell, seen, nullptr, XLAYER);
     });
     // the other half of the default path: the peer's rows say they arrived by no longer holding the tag word, so a
     // peer that never writes one is polled, not waited for by a word
@@ -634,7 +648,7 @@ void check_tier_wait_bounded(cudaStream_t s) {
     expect_give_up("combine, peer rows never land (default path)", K::kDmBellPeerRows, peer, [&] {
         ck(cudaMemcpyAsync(rows, tagged.data(), tagged.size() * 4, cudaMemcpyHostToDevice, s), "wait bound tag rows");
         K::dec_moe_combine(parts, rows, rows + (size_t) NT * KD * WIDTH, d_plan, wts, nullptr, out, WIDTH, KD, NT,
-                           nullptr, nullptr, 1u, s, false, bell + 1, bell, seen, nullptr, 3);
+                           nullptr, nullptr, XRING, s, false, bell + 1, bell, seen, nullptr, XLAYER);
     });
     (void) cudaFree(d_plan);
     (void) cudaFreeHost(bell);
@@ -656,6 +670,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     bool bench = false;
+    bool wait_bounds = false;   // the bounded-wait cases cost about one kDmTierWaitBoundNs each: ask for them by name
     int stress_n = 0;
     bool stress_dup = false, stress_torn = false;
     unsigned stress_seed = 4242u;
@@ -663,6 +678,7 @@ int main(int argc, char** argv) {
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
+        if (std::strcmp(argv[i], "--wait-bounds") == 0) { wait_bounds = true; continue; }
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }
         if (std::strcmp(argv[i], "--stress-torn") == 0) { stress_torn = true; continue; }
@@ -727,8 +743,10 @@ int main(int argc, char** argv) {
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 1.f);
 
-    std::printf("bounded tier waits:\n");
-    check_tier_wait_bounded(s0);
+    if (wait_bounds) {   // one kDmTierWaitBoundNs per case: --wait-bounds, not every mode
+        std::printf("bounded tier waits:\n");
+        check_tier_wait_bounded(s0);
+    }
 
     for (int l : layers) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
