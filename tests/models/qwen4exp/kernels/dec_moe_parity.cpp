@@ -648,6 +648,8 @@ void check_tier_wait_bounded(cudaStream_t s) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             arrive();   // host-mapped memory: the device sees this the way it sees a peer's write
         });
+        // no timeout here: the point of this case is that the bound is not what ends the wait, and if the bound did
+        // fire, the abort-word check below fails and says so
         const cudaError_t q = cudaStreamSynchronize(s);
         const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         t.join();
@@ -666,19 +668,28 @@ void check_tier_wait_bounded(cudaStream_t s) {
                    [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, nullptr, XLAYER, false, false); });
     expect_lands("wait kernel, both words late", both, both_late,
                  [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, nullptr, XLAYER, false, false); });
-    expect_give_up("wait kernel, counters on", K::kDmBellPeer, both,
-                   [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
+    // the counters, both ways round.  A layer whose tiers land must be counted; a layer whose wait then gives up
+    // must not be, and dm_wait_kernel clears S[2..4] per launch so that is checkable at all.
+    std::vector<unsigned long long> h((size_t) K::kDmStatWords);
+    auto read_stats = [&](unsigned long long* dst) {
+        ck(cudaMemcpy(dst, wstat, (size_t) K::kDmStatWords * 8, cudaMemcpyDeviceToHost), "wait bound stats read");
+    };
     expect_lands("wait kernel, counters on, words late", both, both_late,
                  [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
-    {   // the counters kept a worst wait, which is the margin the bound is judged on, and the report spells it out
-        std::vector<unsigned long long> h((size_t) K::kDmStatWords);
-        ck(cudaMemcpy(h.data(), wstat, h.size() * 8, cudaMemcpyDeviceToHost), "wait bound stats read");
-        const bool recorded = h[K::kDmStatMax + 2] > 0ull && h[K::kDmStatMax + 3] > 0ull;
-        std::printf("  counters keep the worst wait: any tier %.3f ms, %s\n",
-                    (double) h[K::kDmStatMax + 2] / 1e6, recorded ? "recorded" : "NOT RECORDED");
-        if (!recorded) ++g_fail;
+    read_stats(h.data());
+    const unsigned long long measured_after_land = h[K::kDmStatMax + 3], worst_after_land = h[K::kDmStatMax + 2];
+    expect_give_up("wait kernel, counters on, both words stuck", K::kDmBellPeer, both,
+                   [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
+    read_stats(h.data());
+    {   // the margin the bound is judged on, and the report line that states it
+        const bool recorded = worst_after_land > 0ull && measured_after_land > 0ull;
+        const bool counted = h[K::kDmStatMax + 3] == measured_after_land && h[K::kDmStatMax + 2] == worst_after_land;
+        std::printf("  counters keep the worst wait: any tier %.3f ms over %.0f measured layers, %s; give-up layer %s\n",
+                    (double) worst_after_land / 1e6, (double) measured_after_land, recorded ? "recorded" : "NOT RECORDED",
+                    counted ? "not counted" : "WRONGLY COUNTED");
+        if (!recorded || !counted) ++g_fail;
         const std::string rep = K::dec_moe_stats_text(h.data(), 1.0);
-        const size_t at = rep.find("worst wait");
+        const size_t at = rep.find("worst tier wait");
         if (at == std::string::npos) {   // the counters report is the only place the margin is readable
             std::printf("    the report has no worst-wait line\n");
             ++g_fail;
