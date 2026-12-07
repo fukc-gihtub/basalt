@@ -173,6 +173,11 @@ std::string dec_moe_stats_text(const unsigned long long* w, double windows) {
                   "peer entries/layer\n", tot_w / windows / 1e6, tot_p / windows / 1e6, tot_c / windows / 1e6,
                   tot_l > 0 ? tot_e / tot_l : 0.0);
     s += buf;
+    const unsigned long long* mx = w + kDmStatMax;
+    std::snprintf(buf, sizeof buf, "  worst wait past CUDA0's work, across %.0f measured layers: peer %.3f ms, CPU "
+                  "pool %.3f ms, any tier %.3f ms (a tier gives up at %.0f ms)\n", (double) mx[3], mx[0] / 1e6,
+                  mx[1] / 1e6, mx[2] / 1e6, (double) kDmTierWaitBoundNs / 1e6);
+    s += buf;
     s += "  per layer peer entries:";
     for (int l = 0; l < kDmStatLayers; ++l) {
         const unsigned long long* c = w + kDmStatLayer + kDmStatPerLayer * l;

@@ -35,6 +35,17 @@ __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int la
     const unsigned long long wp = np > 0 && tp > tc ? tp - tc : 0ull, wc = nc > 0 && S[4] > tc ? S[4] - tc : 0ull;
     b[0] += 1; b[1] += w > 0; b[2] += w; b[3] += tp > tr ? tp - tr : 0ull; b[4] += tc > tr ? tc - tr : 0ull;
     b[5] += nc > 0; b[6] += wp; b[7] += wc;
+    // the worst waits this run saw (one thread runs this kernel, so no atomics), counted only over the layers where
+    // a tier actually landed - dm_poll_tiers leaves S[3] at zero when it gave up, which is what says so.  A tier that
+    // gave up contributes nothing, so these say how much room is left under kDmTierWaitBoundNs rather than how long
+    // a wait that never ended would have run.
+    if ((np > 0 || nc > 0) && tl > 0ull) {
+        unsigned long long* mx = S + kDmStatMax;
+        if (wp > mx[0]) mx[0] = wp;
+        if (wc > mx[1]) mx[1] = wc;
+        if (w > mx[2]) mx[2] = w;
+        mx[3] += 1;
+    }
     if (layer >= 0 && layer < kDmStatLayers) {
         unsigned long long* l = S + kDmStatLayer + kDmStatPerLayer * layer;
         l[0] += (unsigned long long) np; l[1] += 1; l[2] += w; l[3] += wc; l[4] += wp;

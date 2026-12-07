@@ -232,15 +232,20 @@ bool dec_moe_table_load(void* stream);
 /// work done, 6 ns from the doorbell to the peer's rows, 7 layers with peer entries; then per CPU-entry count.
 constexpr int kDmStatBucket = 8, kDmStatLayer = kDmStatBucket + 16 * 8, kDmStatLayers = 64, kDmStatPerLayer = 8;
 constexpr int kDmStatCpu = kDmStatLayer + kDmStatPerLayer * kDmStatLayers;   ///< + 2 min(CPU entries, 7): layers, ns to landed
-constexpr int kDmStatWords = kDmStatCpu + 16;
-/// One line per peer-entry count and two per-layer lines from the counters (host copy).
+/// kDmMax + j: j 0 the longest peer wait past CUDA0's work, 1 the longest the CPU pool took, 2 the longest any tier
+/// took, 3 the layers counted.  Averages say a tier is usually early; these say how much room kDmTierWaitBoundNs
+/// has, which is the number that decides whether the bound can fire on a healthy machine.
+constexpr int kDmStatMax = kDmStatCpu + 16, kDmStatMaxWords = 4;
+constexpr int kDmStatWords = kDmStatMax + kDmStatMaxWords;
+/// One line per peer-entry count, two per-layer lines, and the worst waits seen (host copy).
 std::string dec_moe_stats_text(const unsigned long long* w, double windows);
 
 /// CUDA0's spin until the tiers this layer uses have landed (the combine waits by itself; this one is for profiles).
 /// A word that has not landed within kDmTierWaitBoundNs ends the wait and names itself in the shared abort word
 /// (wait_abort.hpp), which the host reads after a window.  `trigger`: the next launch (a programmatic dependent) may
 /// start while this one waits.  `skip_peer`: the peer's rows are polled by the combine (its tag_done), so only the
-/// CPU pool's word is waited for.
+/// CPU pool's word is waited for - in the plain wait; with `stats` the counters read both words regardless, because
+/// that path exists to time the tiers and the peer's word is raised for every ring it serves.
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
                   uint32_t ring, void* stream, unsigned long long* stats = nullptr, int layer = 0, bool trigger = false,
                   bool skip_peer = false);
