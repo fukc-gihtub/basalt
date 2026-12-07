@@ -232,9 +232,13 @@ bool dec_moe_table_load(void* stream);
 /// work done, 6 ns from the doorbell to the peer's rows, 7 layers with peer entries; then per CPU-entry count.
 constexpr int kDmStatBucket = 8, kDmStatLayer = kDmStatBucket + 16 * 8, kDmStatLayers = 64, kDmStatPerLayer = 8;
 constexpr int kDmStatCpu = kDmStatLayer + kDmStatPerLayer * kDmStatLayers;   ///< + 2 min(CPU entries, 7): layers, ns to landed
-/// kDmMax + j: j 0 the longest peer wait past CUDA0's work, 1 the longest the CPU pool took, 2 the longest any tier
-/// took, 3 the layers counted.  Averages say a tier is usually early; these say how much room kDmTierWaitBoundNs
-/// has, which is the number that decides whether the bound can fire on a healthy machine.
+/// kDmMax + j: j 0 the longest peer wait, 1 the longest the CPU pool's, 2 the longest any tier's, 3 the layers
+/// counted.  Averages say a tier is usually early; these say how much room kDmTierWaitBoundNs has, which is the
+/// number that decides whether the bound can fire on a healthy machine.  The origin is the wait's own start (S[1],
+/// recorded as the wait kernel, or the combine's waiting thread, begins): on the default path that is when the
+/// combine first needs the rows, so it is the figure the bound is judged against, while on this counters path the
+/// wait kernel runs under PDL after CUDA0's work though the tier was rung earlier, so it is a floor on the real
+/// wait rather than the wait.  Counted only over layers whose tiers actually landed.
 constexpr int kDmStatMax = kDmStatCpu + 16, kDmStatMaxWords = 4;
 constexpr int kDmStatWords = kDmStatMax + kDmStatMaxWords;
 /// One line per peer-entry count, two per-layer lines, and the worst waits seen (host copy).

@@ -169,6 +169,9 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
                                unsigned long long* abort) {
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
+        // one layer's times are its own: S[3] is how dm_stat_record tells a layer whose tiers all landed from one
+        // that gave up, so it must not still hold the previous layer's value
+        stats[2] = stats[3] = stats[4] = 0ull;
         stats[1] = dm_clock();
         dm_poll_tiers(plan, peer_done, host_flag, ring, stats, abort, layer);
         pdl_wait();
