@@ -28,6 +28,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 
 #include <cuda_runtime.h>
 
@@ -556,6 +557,37 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
                 windows, aborted, checked, warm_pct);
 }
 
+// A tier's doorbell that never lands ends its wait: the shared abort word names it (wait_abort.hpp) and the stream
+// finishes, so the launches after it run instead of the stream and every window after it staying wedged.  Both words
+// are left short, so the peer's and the CPU pool's waits give up in one launch; it costs kDmTierWaitBoundNs.
+void check_tier_wait_bounded(cudaStream_t s) {
+    K::wait_abort_init();
+    K::wait_abort_clear();
+    K::DmPlan plan{};
+    plan.counts[2] = 1;
+    plan.counts[3] = 1;
+    K::DmPlan* d_plan = nullptr;
+    uint32_t* bell = nullptr;
+    ck(cudaMalloc((void**) &d_plan, sizeof plan), "wait bound plan");
+    ck(cudaMemcpy(d_plan, &plan, sizeof plan, cudaMemcpyHostToDevice), "wait bound plan copy");
+    ck(cudaMalloc((void**) &bell, sizeof(uint32_t)), "wait bound word");
+    ck(cudaMemset(bell, 0, sizeof(uint32_t)), "wait bound word zero");
+    K::dec_moe_wait(d_plan, bell, bell, 1u, s);
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaError_t q = cudaErrorNotReady;
+    while ((q = cudaStreamQuery(s)) == cudaErrorNotReady &&
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0) {}
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const unsigned long long code = K::wait_abort_code();
+    const bool named = (code >> 56 & 0x7fu) == (unsigned long long) K::kWaitDmTier;
+    std::printf("  tier doorbell wait: %s in %.2f s, abort word %s: %s\n", q == cudaSuccess ? "ended" : "STILL WAITING",
+                took, named ? "names it" : "not it", code != 0 ? K::wait_abort_text(code).c_str() : "nothing");
+    if (q != cudaSuccess || !named) ++g_fail;
+    K::wait_abort_clear();
+    (void) cudaFree(d_plan);
+    (void) cudaFree(bell);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -637,6 +669,9 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.f, 1.f);
+
+    std::printf("bounded tier waits:\n");
+    check_tier_wait_bounded(s0);
 
     for (int l : layers) {
         if (l < 0 || l >= 64 || fmt[l].first < 0) { std::printf("layer %d: no experts\n", l); ++g_fail; continue; }
