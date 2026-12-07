@@ -561,11 +561,15 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
 
 // A tier's doorbell that never lands ends its wait: the shared abort word names the word, the layer and the ring
 // (wait_abort.hpp) and the stream finishes, so the launches after it run instead of the stream and every window
-// behind it staying wedged.  Four cases, each costing kDmTierWaitBoundNs: the wait kernel's two words (both stuck, so
-// the code must be the first word's and the second wait must fall through on the shared word rather than sit out its
-// own bound), its counters path, which polls both words itself, a split layer's mixer share, and the combine's own
-// wait for the CPU pool - which is the default path.  A case that does not finish releases its word, so a stuck
-// launch cannot block the frees below.  The test-only combine variant that takes tier words is not covered here.
+// behind it staying wedged.  Every wait is run both ways.  Five cases leave a word or a set of rows short and check
+// that the wait ends at the bound (from below as well as above), names the right word with the layer and ring, and
+// costs one bound rather than one per word: the wait kernel's two words, its counters path, which polls both words
+// itself, a split layer's mixer share, and both halves of the default path - the combine's wait for the CPU pool's
+// flag and its poll of the peers' rows.  Five more let the same word or row arrive about 300 ms late from a host
+// thread and check that nothing gives up: the abort word stays clear and the launch finishes, which is the case a
+// bound that is too tight would fail.  The counters case also checks that the worst wait landed in the stats.  A
+// case that does not finish releases its words, so a stuck launch cannot block the frees below.  The test-only
+// combine variant that takes tier words is not covered here.
 void check_tier_wait_bounded(cudaStream_t s) {
     K::wait_abort_init();
     constexpr double kBoundS = (double) K::kDmTierWaitBoundNs / 1e9;
@@ -573,21 +577,24 @@ void check_tier_wait_bounded(cudaStream_t s) {
     constexpr int XLAYER = 3;                    // what every case asks the report to carry, and checks it for
     constexpr uint32_t XRING = 1u;
     K::DmPlan* d_plan = nullptr;
-    float *parts = nullptr, *rows = nullptr, *wts = nullptr, *out = nullptr;
+    float *parts = nullptr, *wts = nullptr, *out = nullptr;
     unsigned* seen = nullptr;
     ck(cudaMalloc((void**) &d_plan, sizeof(K::DmPlan)), "wait bound plan");
-    // host-mapped, as a doorbell is in a run, so the case below that does not finish can be released from here
+    // host-mapped, as a doorbell is in a run, so the cases below that must not finish can be released from here, and
+    // so a host thread can make a peer row arrive late
     uint32_t* bell = hmap<uint32_t>(2);
+    float* rows = hmap<float>((size_t) NT * KD * WIDTH * 2);
     ck(cudaMalloc((void**) &parts, (size_t) NT * KD * WIDTH * 4), "wait bound parts");
-    ck(cudaMalloc((void**) &rows, (size_t) NT * KD * WIDTH * 8), "wait bound tier rows");
     ck(cudaMalloc((void**) &wts, (size_t) NT * KD * 4), "wait bound weights");
     ck(cudaMalloc((void**) &out, (size_t) NT * WIDTH * 4), "wait bound output");
     ck(cudaMalloc((void**) &seen, sizeof(unsigned)), "wait bound seen");
     ck(cudaMemsetAsync(parts, 0, (size_t) NT * KD * WIDTH * 4, s), "wait bound parts zero");
-    ck(cudaMemsetAsync(rows, 0, (size_t) NT * KD * WIDTH * 8, s), "wait bound rows zero");
     ck(cudaMemsetAsync(wts, 0, (size_t) NT * KD * 4, s), "wait bound weights zero");
     ck(cudaMemsetAsync(out, 0, (size_t) NT * WIDTH * 4, s), "wait bound output zero");
     ck(cudaMemsetAsync(seen, 0, sizeof(unsigned), s), "wait bound seen zero");
+    unsigned long long* wstat = nullptr;   // the counters' path polls both words itself, and keeps the worst waits
+    ck(cudaMalloc((void**) &wstat, (size_t) K::kDmStatWords * 8), "wait bound stats");
+    ck(cudaMemsetAsync(wstat, 0, (size_t) K::kDmStatWords * 8, s), "wait bound stats zero");
     auto expect_give_up = [&](const char* what, unsigned kind, const K::DmPlan& plan, const std::function<void()>& launch) {
         K::wait_abort_clear();
         ck(cudaMemsetAsync(bell, 0, 2 * sizeof(uint32_t), s), "wait bound words zero");
@@ -607,53 +614,116 @@ void check_tier_wait_bounded(cudaStream_t s) {
         // the shared word's whole point: a second wait in the same launch falls through at once, so a launch costs one
         // bound and not one per word it waits for.  That claim is checked where it is deterministic - one thread
         // waiting two words in order, so the first word's code is set before the second wait begins.
-        const bool one_bound = took < kBoundS + 3.0;
+        // both edges.  Giving up early is the dangerous direction - a stale abort word, a clock unit or a wrong poll
+        // interval all make a wait that never happened look like a bound that held - so the elapsed time is checked
+        // from below too.
+        const bool at_the_bound = took >= 0.9 * kBoundS && took < kBoundS + 3.0;
         std::printf("  %s: %s in %.2f s, word %s: %s\n", what, q == cudaSuccess ? "ended" : "STILL WAITING", took,
                     named ? "named" : "NOT NAMED", code != 0 ? K::wait_abort_text(code).c_str() : "nothing");
         if (q != cudaSuccess) {   // let a stuck launch finish before the next case re-zeroes these words and the frees
             *(volatile uint32_t*) bell = UINT32_MAX;        // the tier words
             *(volatile uint32_t*) (bell + 1) = UINT32_MAX;   // tag_done is what ends a peer-row poll
+            const auto t1 = std::chrono::steady_clock::now();   // a fresh clock: t0 has already run out
             while (cudaStreamQuery(s) == cudaErrorNotReady &&
-                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0) {}
-            (void) cudaStreamSynchronize(s);
+                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 10.0) {}
+            if (cudaStreamQuery(s) != cudaSuccess) {   // the release never reached it: say so, do not block forever
+                std::printf("    the released launch still has not finished\n");
+                ++g_fail;
+            }
         }
-        if (q != cudaSuccess || !named || !one_bound) ++g_fail;
+        if (q != cudaSuccess || !named || !at_the_bound) ++g_fail;
         K::wait_abort_clear();
+    };
+    // The other edge, and the one the change actually risks: a tier that lands late must not give up.  A host thread
+    // makes the word or the row arrive about a third of a second in, which is what a busy box looks like to a wait,
+    // and the launch has to finish clean with no code set.  Without these the cases above only prove the upper edge.
+    auto expect_lands = [&](const char* what, const K::DmPlan& plan, const std::function<void()>& arrive,
+                            const std::function<void()>& launch) {
+        K::wait_abort_clear();
+        ck(cudaMemsetAsync(bell, 0, 2 * sizeof(uint32_t), s), "wait bound words zero");
+        ck(cudaMemcpyAsync(d_plan, &plan, sizeof plan, cudaMemcpyHostToDevice, s), "wait bound plan copy");
+        launch();
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            arrive();   // host-mapped memory: the device sees this the way it sees a peer's write
+        });
+        const cudaError_t q = cudaStreamSynchronize(s);
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        t.join();
+        const bool clean = q == cudaSuccess && K::wait_abort_code() == 0ull && took > 0.15 && took < 0.9 * kBoundS;
+        std::printf("  %s: %s after %.3f s, abort word %s\n", what, q == cudaSuccess ? "finished" : cudaGetErrorString(q),
+                    took, K::wait_abort_code() == 0ull ? "clear" : "SET");
+        if (!clean) ++g_fail;
+    };
+    auto both_late = [&] {
+        *(volatile uint32_t*) bell = XRING;
+        *(volatile uint32_t*) (bell + 1) = XRING;
     };
     K::DmPlan both{};
     both.counts[2] = both.counts[3] = 1;
     expect_give_up("wait kernel, both words stuck", K::kDmBellPeer, both,
                    [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, nullptr, XLAYER, false, false); });
-    unsigned long long* wstat = nullptr;   // the counters' path polls both words itself
-    ck(cudaMalloc((void**) &wstat, (size_t) K::kDmStatWords * 8), "wait bound stats");
-    ck(cudaMemsetAsync(wstat, 0, (size_t) K::kDmStatWords * 8, s), "wait bound stats zero");
+    expect_lands("wait kernel, both words late", both, both_late,
+                 [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, nullptr, XLAYER, false, false); });
     expect_give_up("wait kernel, counters on", K::kDmBellPeer, both,
                    [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
+    expect_lands("wait kernel, counters on, words late", both, both_late,
+                 [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
+    {   // the counters kept a worst wait, which is the margin the bound is judged on, and the report spells it out
+        std::vector<unsigned long long> h((size_t) K::kDmStatWords);
+        ck(cudaMemcpy(h.data(), wstat, h.size() * 8, cudaMemcpyDeviceToHost), "wait bound stats read");
+        const bool recorded = h[K::kDmStatMax + 2] > 0ull && h[K::kDmStatMax + 3] > 0ull;
+        std::printf("  counters keep the worst wait: any tier %.3f ms, %s\n",
+                    (double) h[K::kDmStatMax + 2] / 1e6, recorded ? "recorded" : "NOT RECORDED");
+        if (!recorded) ++g_fail;
+        const std::string rep = K::dec_moe_stats_text(h.data(), 1.0);
+        const size_t at = rep.find("worst wait");
+        if (at == std::string::npos) {   // the counters report is the only place the margin is readable
+            std::printf("    the report has no worst-wait line\n");
+            ++g_fail;
+        } else {
+            const size_t end = rep.find('\n', at);
+            std::printf("  %s\n", rep.substr(at, end == std::string::npos ? std::string::npos : end - at).c_str());
+        }
+    }
     (void) cudaFree(wstat);
     expect_give_up("mixer share, word stuck", K::kDmBellMix, both,
                    [&] { K::dec_moe_mix_wait(bell, XRING, s, XLAYER); });
+    expect_lands("mixer share, word late", both, [&] { *(volatile uint32_t*) bell = XRING; },
+                 [&] { K::dec_moe_mix_wait(bell, XRING, s, XLAYER); });
     K::DmPlan cpu{};
     cpu.counts[3] = 1;
     cpu.kind[0] = -1;   // the row is the CPU pool's
-    expect_give_up("combine, CPU pool word (default path)", K::kDmBellCpuPool, cpu, [&] {
-        K::dec_moe_combine(parts, rows, rows + (size_t) NT * KD * WIDTH, d_plan, wts, nullptr, out, WIDTH, KD, NT,
-                           nullptr, nullptr, XRING, s, false, bell + 1, bell, seen, nullptr, XLAYER);
-    });
+    const size_t nrow = (size_t) NT * KD * WIDTH;
+    auto combine = [&] {
+        K::dec_moe_combine(parts, rows, rows + nrow, d_plan, wts, nullptr, out, WIDTH, KD, NT, nullptr, nullptr, XRING,
+                           s, false, bell + 1, bell, seen, nullptr, XLAYER);
+    };
+    expect_give_up("combine, CPU pool word (default path)", K::kDmBellCpuPool, cpu, combine);
+    expect_lands("combine, CPU pool word late (default path)", cpu, [&] { *(volatile uint32_t*) bell = XRING; },
+                 combine);
     // the other half of the default path: the peer's rows say they arrived by no longer holding the tag word, so a
     // peer that never writes one is polled, not waited for by a word
     K::DmPlan peer{};
     peer.counts[2] = 1;
     peer.kind[0] = 2;   // the row is a peer's
-    std::vector<uint32_t> tagged((size_t) NT * KD * WIDTH, K::dec_moe_tag_word());   // every peer row still unwritten
+    auto tag_the_rows = [&] {   // host-mapped, so a host thread can make the rows arrive late
+        for (size_t i = 0; i < nrow; ++i) ((uint32_t*) rows)[i] = K::dec_moe_tag_word();
+    };
     expect_give_up("combine, peer rows never land (default path)", K::kDmBellPeerRows, peer, [&] {
-        ck(cudaMemcpyAsync(rows, tagged.data(), tagged.size() * 4, cudaMemcpyHostToDevice, s), "wait bound tag rows");
-        K::dec_moe_combine(parts, rows, rows + (size_t) NT * KD * WIDTH, d_plan, wts, nullptr, out, WIDTH, KD, NT,
-                           nullptr, nullptr, XRING, s, false, bell + 1, bell, seen, nullptr, XLAYER);
+        tag_the_rows();
+        combine();
     });
+    expect_lands("combine, peer rows land late (default path)", peer,
+                 [&] { for (size_t i = 0; i < nrow; ++i) rows[i] = 1.0f; }, [&] {
+                     tag_the_rows();
+                     combine();
+                 });
     (void) cudaFree(d_plan);
     (void) cudaFreeHost(bell);
+    (void) cudaFreeHost(rows);
     (void) cudaFree(parts);
-    (void) cudaFree(rows);
     (void) cudaFree(wts);
     (void) cudaFree(out);
     (void) cudaFree(seen);
