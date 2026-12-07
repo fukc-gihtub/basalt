@@ -21,11 +21,15 @@ __device__ __forceinline__ unsigned long long dm_clock() {
 }
 
 // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
-// tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored
+// tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored.  A layer whose
+// tiers did not all land is not recorded at all: it would report a tier that never landed as one that landed at
+// zero time, and it would dilute the averages and the layer counts that say what fraction of the run was measured.
 __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
     const int np = plan->counts[2], nc = plan->counts[3];
     const unsigned long long tr = S[0], tc = S[1];
     const unsigned long long tp = np > 0 ? S[2] : tr, tl = (np > 0 || nc > 0) ? S[3] : tc;
+    if ((np > 0 || nc > 0) && tl == 0ull) return;   // a give-up layer: dm_poll_tiers leaves S[3] at zero, and
+                                                      // dm_wait_kernel clears S[2..4] per launch so that is exact
     if (nc > 0) {
         unsigned long long* c = S + kDmStatCpu + 2 * min(nc, 7);
         c[0] += 1; c[1] += S[4] > tr ? S[4] - tr : 0ull;
@@ -35,10 +39,9 @@ __device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int la
     const unsigned long long wp = np > 0 && tp > tc ? tp - tc : 0ull, wc = nc > 0 && S[4] > tc ? S[4] - tc : 0ull;
     b[0] += 1; b[1] += w > 0; b[2] += w; b[3] += tp > tr ? tp - tr : 0ull; b[4] += tc > tr ? tc - tr : 0ull;
     b[5] += nc > 0; b[6] += wp; b[7] += wc;
-    // the worst waits this run saw (one thread runs this kernel, so no atomics), counted only over the layers where
-    // a tier actually landed - dm_poll_tiers leaves S[3] at zero when it gave up, which is what says so.  A tier that
-    // gave up contributes nothing, so these say how much room is left under kDmTierWaitBoundNs rather than how long
-    // a wait that never ended would have run.
+    // the worst waits this run saw (one thread runs this kernel, so no atomics).  Only recorded over layers whose
+    // tiers landed - see the guard above - so these say how much room is left under kDmTierWaitBoundNs rather than
+    // how long a wait that never ended would have run.
     if ((np > 0 || nc > 0) && tl > 0ull) {
         unsigned long long* mx = S + kDmStatMax;
         if (wp > mx[0]) mx[0] = wp;

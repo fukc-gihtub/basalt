@@ -678,16 +678,24 @@ void check_tier_wait_bounded(cudaStream_t s) {
                  [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
     read_stats(h.data());
     const unsigned long long measured_after_land = h[K::kDmStatMax + 3], worst_after_land = h[K::kDmStatMax + 2];
+    // both plans here have one peer entry, so they share the counters' peer-entry bucket: its layer count is
+    // whether the give-up layer reached the averages at all, which is a different leak from the maxima's count
+    const unsigned long long bucket_layers = h[K::kDmStatBucket + 8 * 1 + 0];
     expect_give_up("wait kernel, counters on, both words stuck", K::kDmBellPeer, both,
                    [&] { K::dec_moe_wait(d_plan, bell, bell, XRING, s, wstat, XLAYER, false, false); });
     read_stats(h.data());
     {   // the margin the bound is judged on, and the report line that states it
         const bool recorded = worst_after_land > 0ull && measured_after_land > 0ull;
         const bool counted = h[K::kDmStatMax + 3] == measured_after_land && h[K::kDmStatMax + 2] == worst_after_land;
+        const bool in_averages = h[K::kDmStatBucket + 8 * 1 + 0] > bucket_layers;
         std::printf("  counters keep the worst wait: any tier %.3f ms over %.0f measured layers, %s; give-up layer %s\n",
                     (double) worst_after_land / 1e6, (double) measured_after_land, recorded ? "recorded" : "NOT RECORDED",
                     counted ? "not counted" : "WRONGLY COUNTED");
         if (!recorded || !counted) ++g_fail;
+        if (in_averages) {   // it would report a tier that never landed as one that landed at zero
+            std::printf("    the give-up layer reached the averages too\n");
+            ++g_fail;
+        }
         const std::string rep = K::dec_moe_stats_text(h.data(), 1.0);
         const size_t at = rep.find("worst tier wait");
         if (at == std::string::npos) {   // the counters report is the only place the margin is readable
