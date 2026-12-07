@@ -10,8 +10,10 @@
 
 namespace basalt::kernels {
 
-/// who timed out (the code's bits 56..62)
-constexpr unsigned kWaitMidChain = 1, kWaitCommitFinisher = 2, kWaitHostRelease = 3;
+/// who timed out (the code's bits 56..62).  A device-planned MoE tier's doorbell puts the word it waited on in kind
+/// (1 the peer's done word, 2 the CPU pool's flag, 3 a split layer's mixer share), the layer in line and the ring in
+/// block; the others put a source line in line and a block index in block.
+constexpr unsigned kWaitMidChain = 1, kWaitCommitFinisher = 2, kWaitHostRelease = 3, kWaitDmTier = 4;
 /// a bounded wait reads the word only once it has waited this long
 constexpr unsigned long long kWaitPollNs = 1000000ull;
 
