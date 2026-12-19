@@ -15,8 +15,10 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/control_vectors.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
@@ -276,6 +278,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         split_vision_ = vision_room(pack_, req.vision);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
+    // the control vector (issue #964's wiring): the tables before any graph is captured, on the card the session
+    // runs; every layer's write is followed by the vector where the residual holds it.  gpu-mode split needs the
+    // tables on every card and is not wired here; peer and single take the vector as it stands.
+    if (req.cvec.given()) {
+        std::string cvec_summary, cvec_err;
+        if (!model::load_control_vectors(req.cvec, g.n_layers, g.n_embd, 1, "museglimmer", cvec_summary, cvec_err))
+            return {model::Status::Error, "museglimmer: control vector: " + cvec_err};
+    }
+    if (basalt::kernels::cvec().loaded() && req.gpus.mode == program::GpuMode::Split)
+        return {model::Status::Error, "museglimmer: control vectors with gpu-mode split need the tables on every "
+                                        "card (cvec_replicate is not wired here)"};
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
