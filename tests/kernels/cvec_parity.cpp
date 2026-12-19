@@ -773,6 +773,74 @@ int main() {
         ck(cudaFree(dR7), "free the Hy4 buffer");
     }
 
+    // ---- the FP32 path at Muse Glimmer's width: 52 layers, 6656 values, one residual a row - the shape the
+    // museglimmer kernels are built for.  Its row is the K = 32 band, the widest the instantiations cover
+    // (6656 / 256 = 26 value ranges, past the DeepSeek row's K = 24); the vector a Muse Glimmer run loads is 51
+    // directions of 6656 over layers 1..51, so the range and the layer count here are the real model's.
+    std::printf("project and add, fp32 streams at Muse Glimmer's width (6656, hc 1)\n");
+    {
+        constexpr int64_t L8 = 52, N8 = 6656, HC8 = 1, T8 = 4, D8 = HC8 * N8;
+        constexpr int64_t kSteer8 = 20;   // a steered layer of the vector's 1..51
+        std::mt19937 rng8(7007);
+        std::normal_distribution<float> nd8(0.0f, 1.0f);
+        std::vector<float> dir8((size_t) (L8 * N8), 0.0f), s8((size_t) L8, 0.0f);
+        {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N8);
+            for (auto& x : v) { x = nd8(rng8); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N8; ++j) dir8[(size_t) (kSteer8 * N8 + j)] = (float) (v[(size_t) j] / nrm);
+            s8[(size_t) kSteer8] = 1.0f;
+        }
+        std::string err8;
+        if (!k::cvec_upload(dir8, s8, /*project*/ 0, 1, 51, N8, HC8, err8)) { std::fprintf(stderr, "%s\n", err8.c_str()); return 2; }
+        k::cvec_set_enabled(true);
+        check(k::cvec().covers(kSteer8) && !k::cvec().covers(kSteer8 - 1) && !k::cvec().covers(52),
+              "Muse width: covers() steers the layer with a direction, in 1..51");
+        std::vector<float> R8((size_t) (T8 * D8));
+        for (auto& x : R8) x = nd8(rng8) * 3.0f;
+        float* dR8 = dalloc<float>(R8.size());
+        up(dR8, R8);
+        k::cvec_apply(dR8, kSteer8, T8, D8, nullptr, 0, nullptr, 0, false, HC8, nullptr);
+        ck(cudaDeviceSynchronize(), "muse project");
+        {
+            const auto got8 = down(dR8, R8.size());
+            double worst8 = 0.0;
+            for (int64_t t = 0; t < T8; ++t)
+                for (int64_t c = 0; c < HC8; ++c) {
+                    const float* h = R8.data() + t * D8 + c * N8;
+                    const float* v = dir8.data() + kSteer8 * N8;
+                    double dot = 0.0;
+                    for (int64_t j = 0; j < N8; ++j) dot += (double) h[j] * v[j];
+                    for (int64_t j = 0; j < N8; ++j)
+                        worst8 = std::fmax(worst8, std::fabs(got8[(size_t) (t * D8 + c * N8 + j)] - (h[j] - dot * v[j])));
+                }
+            std::printf("    max |err| %.3g\n", worst8);
+            check(worst8 < 1e-4, "Muse width: project matches h - s (h.v) v (s = 1)");
+        }
+        up(dR8, R8);
+        k::cvec_apply(dR8, kSteer8 - 1, T8, D8, nullptr, 0, nullptr, 0, false, HC8, nullptr);
+        ck(cudaDeviceSynchronize(), "muse off layer");
+        check(std::memcmp(down(dR8, R8.size()).data(), R8.data(), R8.size() * 4) == 0,
+              "Muse width: a layer without a direction is untouched");
+        if (!k::cvec_upload(dir8, s8, /*add*/ 1, 1, 51, N8, HC8, err8)) return 2;
+        up(dR8, R8);
+        k::cvec_apply(dR8, kSteer8, T8, D8, nullptr, 0, nullptr, 0, false, HC8, nullptr);
+        ck(cudaDeviceSynchronize(), "muse add");
+        {
+            const auto got8 = down(dR8, R8.size());
+            bool same = true;
+            for (int64_t t = 0; t < T8; ++t)
+                for (int64_t c = 0; c < HC8; ++c)
+                    for (int64_t j = 0; j < N8; ++j) {
+                        const size_t i = (size_t) (t * D8 + c * N8 + j);
+                        same = same && got8[i] == R8[i] + dir8[(size_t) (kSteer8 * N8 + j)];
+                    }
+            check(same, "Muse width: add is h + d in every stream (bitwise)");
+        }
+        ck(cudaFree(dR8), "free the Muse buffer");
+    }
+
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
