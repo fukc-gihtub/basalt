@@ -3,6 +3,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -231,6 +232,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         ffn_end(fe, rows, E, st);
+        // the vector rides between the write and the next reader - this walk's ffn_end has no fused tail (the next
+        // layer's input norm is a step of its own), so the steered residual is what attn_input and the taps read
+        if (bk::cvec().covers(l)) bk::cvec_apply(x_, l, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, st);
         if (l + 1 < g.n_layers) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
