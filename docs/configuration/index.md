@@ -274,9 +274,9 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 A GGUF control vector added to the residual stream, after each steered layer's output - and, on Mistral 5 Nano,
 on its writers' updates: those writers distribute one update over three residual streams, so its vector goes on
 the update, before the write, the placement a weight ablation of the writer corresponds to. Qwen3.8-Flash-Next,
-Qwen3.8-27B, Qwen4-35B-A3B, Mistral 5 Nano, DeepSeek-V4.1-Flash and Hy4-flash take these flags: they are read by
-the `qwen4exp`, `qwen35`, `mistral5`, `deepseek41` and `hy4flash` loaders, so every model of those five
-architectures takes them. Measured on Qwen3.8-Flash-Next,
+Qwen3.8-27B, Qwen4-35B-A3B, Mistral 5 Nano, DeepSeek-V4.1-Flash, Hy4-flash and Muse Glimmer 1.5 take these flags:
+they are read by the `qwen4exp`, `qwen35`, `mistral5`, `deepseek41`, `hy4flash` and `museglimmer` loaders, so every
+model of those six architectures takes them. Measured on Qwen3.8-Flash-Next,
 Qwen3.8-27B and Mistral 5 Nano. A vector that was loaded
 applies to every request; a request turns it off with `experimental_speed_projection: false` (`cvec=0` to the
 engine) and then runs bit for bit as the stock model. One engine has one switch, which every running slot shares.
